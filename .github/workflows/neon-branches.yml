@@ -2,8 +2,9 @@
 # per same-repo PR, created on open/reopen and deleted on close. ci.yml's e2e
 # job does not use it: PR e2e runs get their own throwaway `ci/e2e-*` branch.
 #
-# Callers (add `synchronize` when using `prisma-migrate`, so later pushes'
-# migrations reach the branch too; creating an existing branch is a no-op):
+# Callers (add `synchronize` when using `prisma-migrate` or `migrate-command`,
+# so later pushes' migrations reach the branch too; creating an existing branch
+# is a no-op):
 #   on:
 #     pull_request:
 #       types: [opened, reopened]
@@ -23,7 +24,7 @@
 # conflicting would keep its Neon branch. That is safe here: the workflow runs
 # from the base branch and the `delete` job only calls the Neon API. Never add a
 # checkout of the PR head or run PR code in the `delete` job, or anywhere on
-# pull_request_target. The one exception is `prisma-migrate` below.
+# pull_request_target. The one exception is the opt-in migrations below.
 #
 # The branch name comes from the PR's head ref, which neondatabase's actions
 # paste into shell scripts, so it is reduced to [A-Za-z0-9._-] (`/` and anything
@@ -39,6 +40,13 @@
 # must stay the last step of the job: nothing that holds NEON_API_KEY or
 # VERCEL_TOKEN may run after PR code on the same runner. The first preview build
 # of a PR can still finish before the migration does; redeploy (or push) once.
+#
+# Custom migrations (opt-in, `migrate-command: "pnpm db:migrate"`): the same
+# steps and the same rules as `prisma-migrate`, but the given command runs
+# instead of `prisma migrate deploy`. DATABASE_URL, DIRECT_URL and
+# DATABASE_URL_UNPOOLED are all set to the branch's direct URL, taken only from
+# the branch creation step; the job fails if that step returned none. Set either
+# `prisma-migrate` or `migrate-command`, not both: the job fails if both are set.
 #
 # Reads NEON_API_KEY and NEON_PROJECT_ID (secret or var), plus optional
 # NEON_DATABASE / NEON_ROLE (secret or var) from the calling repository.
@@ -102,12 +110,16 @@ on:
         description: Check out the PR and run `prisma migrate deploy` on its Neon branch (direct URL). Runs PR code; pull_request events only.
         type: boolean
         default: false
+      migrate-command:
+        description: Command (e.g. `pnpm db:migrate`) that migrates the PR's Neon branch, with DATABASE_URL, DIRECT_URL and DATABASE_URL_UNPOOLED set to its direct URL. Runs PR code; pull_request events only. Cannot be combined with prisma-migrate. Empty disables it.
+        type: string
+        default: ""
       node-version:
-        description: Node.js version for prisma-migrate.
+        description: Node.js version for prisma-migrate and migrate-command.
         type: string
         default: "24"
       pnpm-version:
-        description: pnpm version for prisma-migrate.
+        description: pnpm version for prisma-migrate and migrate-command.
         type: string
         default: "10.1.0"
       expires-in-days:
@@ -171,6 +183,16 @@ jobs:
         if: inputs.prisma-migrate && github.event_name != 'pull_request'
         run: |
           echo "::error::prisma-migrate runs PR code, so it only runs on pull_request events, not $GITHUB_EVENT_NAME."
+          exit 1
+      - name: Require pull_request for migrate-command
+        if: inputs.migrate-command != '' && github.event_name != 'pull_request'
+        run: |
+          echo "::error::migrate-command runs PR code, so it only runs on pull_request events, not $GITHUB_EVENT_NAME."
+          exit 1
+      - name: Refuse both prisma-migrate and migrate-command
+        if: inputs.prisma-migrate && inputs.migrate-command != ''
+        run: |
+          echo "::error::Set either prisma-migrate or migrate-command, not both."
           exit 1
       - name: Refuse the default branch as a Vercel preview parent
         if: inputs.vercel-preview-env
@@ -279,20 +301,31 @@ jobs:
       # PR code from here on. Keep these steps last: see the header.
       # Credentials are not persisted, and only this branch's URLs (never
       # repository secrets) are in the environment. migrate deploy takes
-      # advisory locks, which don't work through the pooler, so both variables
-      # get the direct URL, as in ci.yml.
+      # advisory locks, which don't work through the pooler, so every database
+      # variable gets the direct URL, as in ci.yml.
+      # An empty URL would leave a migrate-command free to pick another database
+      # (a committed .env or a default in its config), so fail first.
+      - name: Require the branch's direct URL for migrate-command
+        if: inputs.migrate-command != ''
+        env:
+          DIRECT_URL: ${{ steps.branch.outputs.db_url }}
+        run: |
+          if [ -z "$DIRECT_URL" ]; then
+            echo "::error::create-branch-action returned no direct URL (db_url)."
+            exit 1
+          fi
       - name: Check out PR
-        if: inputs.prisma-migrate
+        if: inputs.prisma-migrate || inputs.migrate-command != ''
         uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Set up pnpm
-        if: inputs.prisma-migrate
+        if: inputs.prisma-migrate || inputs.migrate-command != ''
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: ${{ inputs.pnpm-version }}
       - name: Set up Node.js
-        if: inputs.prisma-migrate
+        if: inputs.prisma-migrate || inputs.migrate-command != ''
         uses: actions/setup-node@v7
         with:
           node-version: ${{ inputs.node-version }}
@@ -303,12 +336,28 @@ jobs:
           DATABASE_URL: ${{ steps.branch.outputs.db_url }}
           DIRECT_URL: ${{ steps.branch.outputs.db_url }}
         run: pnpm install --frozen-lockfile
+      - name: Install dependencies for migrate-command
+        if: inputs.migrate-command != ''
+        env:
+          DATABASE_URL: ${{ steps.branch.outputs.db_url }}
+          DIRECT_URL: ${{ steps.branch.outputs.db_url }}
+          DATABASE_URL_UNPOOLED: ${{ steps.branch.outputs.db_url }}
+        run: pnpm install --frozen-lockfile
       - name: Apply Prisma migrations to Neon branch
         if: inputs.prisma-migrate
         env:
           DATABASE_URL: ${{ steps.branch.outputs.db_url }}
           DIRECT_URL: ${{ steps.branch.outputs.db_url }}
         run: pnpm exec prisma migrate deploy
+      # The command comes through env, never ${{ }} in the script body.
+      - name: Apply custom migrations to Neon branch
+        if: inputs.migrate-command != ''
+        env:
+          MIGRATE_COMMAND: ${{ inputs.migrate-command }}
+          DATABASE_URL: ${{ steps.branch.outputs.db_url }}
+          DIRECT_URL: ${{ steps.branch.outputs.db_url }}
+          DATABASE_URL_UNPOOLED: ${{ steps.branch.outputs.db_url }}
+        run: bash -eo pipefail -c "$MIGRATE_COMMAND"
 
   delete:
     # Dependabot-triggered events get Dependabot's secrets, not the repository's,
