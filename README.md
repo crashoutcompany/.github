@@ -51,6 +51,12 @@ for `ci.yml`.
   and stays the job's last step. `node-version` / `pnpm-version` default to
   `24` / `10.1.0`, as in `ci.yml`. Without it, a PR that changes the schema
   gets a preview on the parent's schema.
+- Custom migrations: `migrate-command` (default empty, off) runs your own
+  command, e.g. `pnpm db:migrate`, in place of `prisma migrate deploy`, under
+  the same rules as `prisma-migrate`, including `synchronize` and the Node and
+  pnpm inputs. `DATABASE_URL`, `DIRECT_URL` and `DATABASE_URL_UNPOOLED` are all
+  set to the branch's direct URL (never a repository secret), and the job fails
+  if branch creation returned none. Setting both inputs fails the job.
 
 - **Drafts.** Neon allows few branches per project and each open PR holds one,
   drafts included, so many bot-opened drafts can hit the limit (and then
